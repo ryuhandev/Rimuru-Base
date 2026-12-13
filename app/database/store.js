@@ -1,0 +1,357 @@
+/**
+ * Copyright (C) 2025-2026 Ryuhan
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * This code is part of Rimuru MD project
+ */
+
+import { readFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import pen from "../utils/logger.js";
+import { isBun, watchDir } from "../utils/tools.js";
+
+/** @type {Set<StoreJson>} */
+const activeStore = new Set();
+
+async function cleanUp() {
+  pen.Debug("Cleaning up active store store");
+  for (const store of activeStore) {
+    if (store instanceof StoreJson && store.saveTimeout) await store.flush();
+  }
+  process.exit(0);
+}
+
+/* Registering clean up for exist */
+process.on("SIGINT", cleanUp);
+process.on("SIGTERM", cleanUp);
+
+/**
+ * @class StoreJson
+ * @description Store data in JSON file
+ */
+export class StoreJson {
+  /**
+   * @param {{saveName?: string, autoSave?: boolean, autoLoad?: boolean, expiration?: number}} opts
+   */
+  constructor({ saveName, autoSave, autoLoad, expiration }) {
+    if (!saveName) throw Error("saveName required");
+
+    this.autoSave = autoSave ?? false;
+    this.saveName = saveName;
+    this.expiration = expiration ?? 0;
+    this.autoLoad = autoLoad ?? false;
+
+    this.saveTimeout = null;
+    this._lastSave = 0;
+    this._saving = false;
+
+    /** @type {Record<string, any>} */
+    this.data = this._initialLoad();
+
+    if (this.autoLoad) this.watch();
+    activeStore.add(this);
+  }
+
+  _initialLoad() {
+    try {
+      const content = readFileSync(this.saveName, "utf8");
+      return JSON.parse(content);
+    } catch (e) {
+      if (e.code !== "ENOENT") pen.Error("Failed initial loading data", e);
+      return {};
+    }
+  }
+
+  /**
+   * Watch for autoloader
+   */
+  async watch() {
+    if (!this.watcher && this.autoLoad) {
+      try {
+        this.watcher = await watchDir(this.saveName, {
+          onChange: async (loc) => {
+            if (Date.now() - this._lastSave < 2000 || this._saving) return;
+
+            pen.Debug("Reloading store due to external change:", loc);
+            await this.load();
+          },
+        });
+      } catch (e) {
+        pen.Error("Failed to start watcher", e);
+      }
+    }
+  }
+
+  /**
+   * Load data from local storage
+   * @param {string} [saveName]
+   */
+  async load(saveName) {
+    try {
+      const targetName = saveName ?? this.saveName;
+      const content = await fs.readFile(targetName, "utf-8");
+      const newData = JSON.parse(content);
+
+      this.data = newData;
+    } catch (e) {
+      if (e.code !== "ENOENT") pen.Error("Failed loading data", e);
+    }
+  }
+
+  async save() {
+    if (this._saving) return;
+    this._saving = true;
+    try {
+      const tempPath = `${this.saveName}.tmp`;
+      const content = JSON.stringify(this.data, null, 2);
+      await fs.writeFile(tempPath, content, "utf8");
+      await fs.rename(tempPath, this.saveName);
+      this._lastSave = Date.now();
+    } catch (e) {
+      pen.Error("Failed saving data", e);
+    } finally {
+      this._saving = false;
+    }
+  }
+
+  saveCheck() {
+    if (this.autoSave) {
+      if (this.saveTimeout) clearTimeout(this.saveTimeout);
+      this.saveTimeout = setTimeout(async () => {
+        await this.save();
+        this.saveTimeout = null;
+      }, 1000);
+    }
+  }
+
+  /**
+   * Set data
+   * @param {string} key
+   * @param {*} value
+   */
+  set(key, value) {
+    if (!key) return;
+
+    this.data[key] = value;
+    this.saveCheck();
+  }
+
+  /**
+   * Get data
+   * @param {string} key
+   * @returns {*}
+   */
+  get(key) {
+    return this.data[key];
+  }
+
+  /**
+   * Delete data
+   * @param {string} key
+   */
+  delete(key) {
+    delete this.data[key];
+    this.saveCheck();
+  }
+
+  /**
+   * Clear all data
+   */
+  clear() {
+    this.data = {};
+    this.saveCheck();
+  }
+
+  /**
+   * Get all keys
+   * @returns {IterableIterator<string>}
+   */
+  keys() {
+    return Object.keys(this.data);
+  }
+
+  /**
+   * Check if key exists
+   * @param {string} key
+   * @returns {boolean}
+   */
+  has(key) {
+    return key in this.data;
+  }
+
+  async flush() {
+    if (this.saveTimeout) {
+      clearTimeout(this.saveTimeout);
+      this.saveTimeout = null;
+    }
+    await this.save();
+  }
+}
+
+/**
+ * Create SQLite connection
+ * @param {string} saveName
+ * @returns {Promise<*>}
+ */
+export async function createSQLite(saveName) {
+  if (isBun) {
+    const { Database } = await import("bun:sqlite");
+    return new Database(saveName);
+  } else {
+    const { DatabaseSync } = await import("node:sqlite");
+    return new DatabaseSync(saveName);
+  }
+}
+
+/** @type {Record<string, any>} List of SQLite connections */
+export const connectionList = {};
+
+/**
+ * @class StoreSQLite
+ * @description Store data in SQLite database
+ */
+export class StoreSQLite {
+  /**
+   * @param {{saveName: string, autoSave: boolean, expiration: number, tableName: string}} opts
+   */
+  constructor({ saveName, autoSave, expiration, tableName }) {
+    if (!saveName) throw Error("saveName required");
+
+    this.autoSave = autoSave ?? false;
+    this.saveName = saveName;
+    this.expiration = expiration ?? 0;
+    this.tableName = tableName ?? "data";
+    this.ready = this._init();
+  }
+
+  async waitReady() {
+    return this.ready;
+  }
+
+  async _init() {
+    if (!connectionList[this.saveName])
+      connectionList[this.saveName] = await createSQLite(this.saveName);
+
+    this.db = connectionList[this.saveName];
+    this.db.exec("PRAGMA journal_mode=WAL");
+    this.db.exec("PRAGMA foreign_keys=ON");
+    this.load();
+  }
+
+  /**
+   * @param {string} sql
+   * @param  {...any} params
+   */
+  run_(sql, ...params) {
+    return this.db.prepare(sql).run(...params);
+  }
+
+  /**
+   * @param {string} sql
+   * @param  {...any} params
+   */
+  get_(sql, ...params) {
+    return this.db.prepare(sql).get(...params);
+  }
+
+  /**
+   * @param {string} sql
+   * @param  {...any} params
+   */
+  all_(sql, ...params) {
+    return this.db.prepare(sql).all(...params);
+  }
+
+  async load() {
+    return this.run_(
+      `CREATE TABLE IF NOT EXISTS ${this.tableName} (key TEXT PRIMARY KEY, value BLOB)`,
+    );
+  }
+
+  save() {}
+
+  /**
+   * Set data
+   * @param {string} key
+   * @param {any} value
+   */
+  set(key, value) {
+    if (!key) return;
+
+    return this.run_(
+      `INSERT OR REPLACE INTO ${this.tableName} (key, value) VALUES (?,?)`,
+      key,
+      JSON.stringify(value),
+    );
+  }
+
+  /**
+   * Get data
+   * @param {string} key
+   * @returns {any}
+   */
+  get(key) {
+    if (!key) return;
+    const row = this.get_(
+      `SELECT value FROM ${this.tableName} WHERE key = ?`,
+      key,
+    );
+    if (!row) return;
+
+    return JSON.parse(row.value);
+  }
+
+  /**
+   * Delete data
+   * @param {string} key
+   */
+  delete(key) {
+    if (!key) return;
+    return this.run_(`DELETE FROM ${this.tableName} WHERE key = ?`, key);
+  }
+
+  /**
+   * Clear data
+   */
+  clear() {
+    return this.run_(`DELETE FROM data`);
+  }
+
+  /**
+   * Get all keys
+   * @returns {IterableIterator<string>}
+   */
+  keys() {
+    return this.all_(`SELECT key FROM data`).map((row) => row.key);
+  }
+
+  /**
+   * Check if key exists
+   * @param {string} key
+   * @returns {boolean}
+   */
+  has(key) {
+    if (!key || typeof key !== "string") return false;
+    return (
+      this.get_(`SELECT 1 FROM ${this.tableName} WHERE key = ?`, key) !==
+      undefined
+    );
+  }
+
+  /**
+   * Create new StoreSQLite instance with different table name
+   * @param {string} tableName
+   * @returns {StoreSQLite}
+   */
+  use(tableName) {
+    return new StoreSQLite({
+      saveName: this.saveName,
+      autoSave: this.autoSave,
+      expiration: this.expiration,
+      tableName: tableName,
+    });
+  }
+}

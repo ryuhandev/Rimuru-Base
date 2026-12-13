@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Runtime data
+data/
+tmp/
+temp/
+store/
+tools/
+/session/
+/sessions/
+/database/
+
+# Files
+.env
+*.test.*
+*.bak
+.*
+!.gitignore
