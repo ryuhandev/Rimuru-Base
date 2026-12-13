@@ -16,9 +16,10 @@ export default {
   phone: "",
 
   /**
-   * Connection method: 'qr' or 'otp'
+   * Connection method: 'otp' (pairing code) atau 'qr'.
+   * Default 'otp': kode pairing 8 digit diminta lewat nomor di atas.
    */
-  method: "qr",
+  method: "otp",
 
   /**
    * Session directory or connection string

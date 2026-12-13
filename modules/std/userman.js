@@ -1,0 +1,206 @@
+/**
+ * Copyright (C) 2025-2026 Ryuhan
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * This code is part of Rimuru MD project
+ */
+
+import { MESSAGES_UPSERT } from "../../app/utils/constants.js";
+import { getRoleBadge, Role } from "../../app/utils/roles.js";
+import { translate } from "../../app/utils/translate.js";
+
+const t = translate({
+  en: {
+    header: "*User Information*",
+    name: "Name",
+    jid: "JID",
+    lid: "LID",
+    roles: "Roles",
+    level: "Level",
+    xp: "XP",
+    status: "Status",
+    banned: "Banned (at {val})",
+    active: "Active",
+    added: "Added",
+    stats: "Statistics",
+    no_user: "No user specified. Tag or quote someone.",
+    no_role: "Please specify a role using -r or --role",
+    invalid_role: "Invalid role. Available roles: {val}",
+    added_role: "Added role *{role}* to {count} user(s).",
+    removed_role: "Removed role *{role}* from {count} user(s).",
+  },
+  id: {
+    header: "*Informasi User*",
+    name: "Nama",
+    jid: "JID",
+    lid: "LID",
+    roles: "Peran",
+    level: "Level",
+    xp: "XP",
+    status: "Status",
+    banned: "Diblokir (pada {val})",
+    active: "Aktif",
+    added: "Ditambahkan",
+    stats: "Statistik",
+    no_user: "Tidak ada user yang ditentukan. Tag atau quote seseorang.",
+    no_role: "Silakan tentukan peran menggunakan -r atau --role",
+    invalid_role: "Peran tidak valid. Peran tersedia: {val}",
+    added_role: "Menambahkan peran *{role}* ke {count} user.",
+    removed_role: "Menghapus peran *{role}* dari {count} user.",
+  },
+});
+
+/** @type {import('../../app/manager/plugin.js').Plugin[]} */
+export default [
+  {
+    cmd: ["user"],
+
+    cat: "user",
+    tags: ["user", "role"],
+    desc: "Get user info and sync with current data",
+    events: [MESSAGES_UPSERT],
+    roles: [Role.USER],
+
+    exec: async (c) => {
+      const jids = c.parseJIDs();
+      const targets = jids.length > 0 ? jids : [c.senderJid];
+      for (let i = 0; i < targets.length; i++) {
+        if (targets[i].includes("@lid"))
+          targets[i] = await c.LIDToPN(targets[i]);
+      }
+
+      const texts = [t("header", {}, c), ""];
+      for (const jid of targets) {
+        const name = c.getName(jid);
+        const updateData = { name, jid };
+
+        const lid = await c.PNToLID(jid).catch(() => null);
+        if (lid) {
+          updateData.lid = lid;
+          const lidName = c.getName(lid);
+          if (lidName) updateData.name = lidName;
+        }
+
+        const user = c.handler().userManager.updateUser(jid, updateData);
+        if (!user) continue;
+
+        const roles = user.roles
+          .map((r) => `${getRoleBadge(r)} ${r}`)
+          .join(", ");
+        const added = new Date(user.addedAt).toLocaleString();
+
+        texts.push(
+          `*${t("name", {}, c)}*: ${user.name || "N/A"}`,
+          `*${t("jid", {}, c)}*: ${jid}`,
+        );
+        if (user.lid) texts.push(`*${t("lid", {}, c)}*: ${user.lid}`);
+        texts.push(
+          `*${t("roles", {}, c)}*: ${roles}`,
+          `*${t("level", {}, c)}*: ${user.level}`,
+          `*${t("xp", {}, c)}*: ${user.xp}`,
+          `*${t("status", {}, c)}*: ${user.banned ? t("banned", { val: new Date(user.bannedAt).toLocaleString() }, c) : t("active", {}, c)}`,
+          `*${t("added", {}, c)}*: ${added}`,
+        );
+
+        if (user.stats && Object.keys(user.stats).length > 0) {
+          texts.push(`\n*${t("stats", {}, c)}*`);
+          for (const [type, count] of Object.entries(user.stats)) {
+            texts.push(`- ${type.replaceAll("Message", "")}: ${count}`);
+          }
+        }
+
+        texts.push("");
+      }
+
+      await c.reply({ text: texts.join("\n").trim() }, { quoted: c.event });
+    },
+  },
+  {
+    cmd: ["role+"],
+
+    cat: "user",
+    tags: ["user", "role"],
+    desc: "Add role to quoted or mentioned user",
+    events: [MESSAGES_UPSERT],
+    roles: [Role.OWNER],
+
+    exec: async (c) => {
+      const jids = c.parseJIDs();
+      if (jids.length === 0)
+        return await c.reply({
+          text: t("no_user", {}, c),
+        });
+
+      for (let i = 0; i < jids.length; i++) {
+        if (jids[i].includes("@lid")) jids[i] = await c.LIDToPN(jids[i]);
+      }
+
+      const role = c.argv?.r ?? c.argv?.role;
+      if (!role)
+        return await c.reply({
+          text: t("no_role", {}, c),
+        });
+
+      if (!Object.values(Role).includes(role)) {
+        return await c.reply({
+          text: t("invalid_role", { val: Object.values(Role).join(", ") }, c),
+        });
+      }
+
+      for (const jid of jids) {
+        const user = c.handler().userManager.getUser(jid);
+        if (!user.roles.includes(role)) {
+          user.roles.push(role);
+          c.handler().userManager.updateUser(jid, { roles: user.roles });
+        }
+      }
+
+      await c.reply({
+        text: t("added_role", { role, count: jids.length }, c),
+      });
+    },
+  },
+  {
+    cmd: ["role-"],
+
+    cat: "user",
+    tags: ["user", "role"],
+    desc: "Remove role from quoted or mentioned user",
+    events: [MESSAGES_UPSERT],
+    roles: [Role.OWNER],
+
+    exec: async (c) => {
+      const jids = c.parseJIDs();
+      if (jids.length === 0)
+        return await c.reply({
+          text: t("no_user", {}, c),
+        });
+
+      for (let i = 0; i < jids.length; i++) {
+        if (jids[i].includes("@lid")) jids[i] = await c.LIDToPN(jids[i]);
+      }
+
+      const role = c.argv?.r ?? c.argv?.role;
+      if (!role)
+        return await c.reply({
+          text: t("no_role", {}, c),
+        });
+
+      for (const jid of jids) {
+        const user = c.handler().userManager.getUser(jid);
+        if (user.roles.includes(role)) {
+          user.roles = user.roles.filter((r) => r !== role);
+          if (user.roles.length === 0) user.roles.push(Role.GUEST);
+          c.handler().userManager.updateUser(jid, { roles: user.roles });
+        }
+      }
+
+      await c.reply({
+        text: t("removed_role", { role, count: jids.length }, c),
+      });
+    },
+  },
+];
